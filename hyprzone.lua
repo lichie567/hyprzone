@@ -21,6 +21,7 @@
 ---@field follow_gaps? boolean Follow Hyprland's general.gaps_in and general.gaps_out settings.
 ---@field rounding? integer|HL.Corners|nil Default rounding for all zones (nil infers decoration.rounding).
 ---@field border_size? integer|nil Default border size for all zones (nil infers general.border_size).
+---@field ignore_window? fun(w: HL.Window): boolean Predicate for windows to leave untouched.
 
 local M = {}
 
@@ -35,6 +36,9 @@ local defaults = {
   rounding = nil,
   border_size = nil,
   keybinds = {},
+  ignore_window = function(_)
+    return false
+  end,
 }
 
 ---@type HyprZone.Config
@@ -228,7 +232,7 @@ function M.move_to_zone(swap)
     local gx, gy = mon.x + zx, mon.y + zy
     if cursor.x >= gx and cursor.y >= gy and cursor.x <= gx + zw and cursor.y <= gy + zh then
       local active = hl.get_active_window()
-      if not active or active.content_type == "game" or not active.floating then
+      if not active or config.ignore_window(active) or not active.floating then
         return
       end
 
@@ -249,7 +253,7 @@ function M.move_to_zone(swap)
               win.address ~= active.address
               and win.floating
               and win.mapped
-              and win.content_type ~= "game"
+              and not config.ignore_window(win)
               and (win.fullscreen or 0) == 0
               and not win.pinned
               and win.at.x == zone_gx
@@ -298,7 +302,7 @@ local function drag()
   focus_hovered_window()
 
   local active = hl.get_active_window()
-  if not active or active.content_type == "game" or not active.floating then
+  if not active or config.ignore_window(active) or not active.floating then
     return
   end
 
@@ -500,7 +504,7 @@ local function reflow_windows(mon, windows, old_zones, incoming)
   local occupied = {}
 
   for _, win in ipairs(windows) do
-    if win.content_type ~= "game" and (win.fullscreen or 0) == 0 and not win.pinned then
+    if not config.ignore_window(win) and (win.fullscreen or 0) == 0 and not win.pinned then
       local matched_oi = nil
       for oi, r in ipairs(old_rects) do
         if win.at.x == r.x and win.at.y == r.y and win.size.x == r.w and win.size.y == r.h then
@@ -664,6 +668,7 @@ function M.setup(opts)
     rounding = opts.rounding,
     border_size = opts.border_size,
     keybinds = opts.keybinds or defaults.keybinds,
+    ignore_window = opts.ignore_window or defaults.ignore_window,
   }
 
   if opts.follow_gaps ~= nil then
