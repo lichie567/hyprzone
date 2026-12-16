@@ -9,10 +9,10 @@
 ---@class HyprZone.Zone
 ---@field monitor? HL.MonitorSelector Optional monitor selector
 ---@field workspace? HL.WorkspaceSelector Optional workspace selector
----@field x integer Monitor-local X offset (pixels, before border/gap adjustment).
----@field y integer Monitor-local Y offset (pixels, before border/gap adjustment).
----@field w integer Zone width (pixels, before border/gap adjustment).
----@field h integer Zone height (pixels, before border/gap adjustment).
+---@field x number Monitor-local X offset (pixels, or 0-1 fraction of monitor width).
+---@field y number Monitor-local Y offset (pixels, or 0-1 fraction of monitor height).
+---@field w number Zone width (pixels, or 0-1 fraction of monitor width).
+---@field h number Zone height (pixels, or 0-1 fraction of monitor height).
 ---@field rules? table<string, any> Optional window rule overrides; defaults are injected during setup().
 
 ---@class HyprZone.Config
@@ -101,8 +101,31 @@ local function monitor_size(mon)
   return w / mon.scale, h / mon.scale
 end
 
+local function resolve_axis(pos, size, total)
+  local pos_frac = pos >= 0 and pos < 1
+  local size_frac = size > 0 and size <= 1
+  local p = pos_frac and math.floor(pos * total + 0.5) or pos
+  if size_frac then
+    local end_p = pos_frac and math.floor((pos + size) * total + 0.5) or (p + math.floor(size * total + 0.5))
+    return p, end_p - p
+  end
+  return p, size
+end
+
+-- Resolves monitor-local (x, y, w, h) to integer pixels (supports 0-1 fractions of monitor dimensions).
+local function zone_bounds(zone, mon)
+  if not mon then
+    return zone.x, zone.y, zone.w, zone.h
+  end
+  local mon_w, mon_h = monitor_size(mon)
+  local x, w = resolve_axis(zone.x, zone.w, mon_w)
+  local y, h = resolve_axis(zone.y, zone.h, mon_h)
+  return x, y, w, h
+end
+
 -- Returns monitor-local (x, y, w, h) adjusted for window border size and gaps.
 local function inset_zone(zone, mon)
+  local zx, zy, zw, zh = zone_bounds(zone, mon)
   local border = (zone.rules and zone.rules.border_size) or config.border_size or hl.get_config("general.border_size") or 0
   local left, top, right, bottom = border, border, border, border
 
@@ -114,13 +137,13 @@ local function inset_zone(zone, mon)
       mon_w, mon_h = monitor_size(mon)
     end
 
-    left = left + (zone.x <= 0 and out_l or in_l)
-    top = top + (zone.y <= 0 and out_t or in_t)
-    right = right + ((mon_w and zone.x + zone.w >= mon_w) and out_r or in_r)
-    bottom = bottom + ((mon_h and zone.y + zone.h >= mon_h) and out_b or in_b)
+    left = left + (zx <= 0 and out_l or in_l)
+    top = top + (zy <= 0 and out_t or in_t)
+    right = right + ((mon_w and zx + zw >= mon_w) and out_r or in_r)
+    bottom = bottom + ((mon_h and zy + zh >= mon_h) and out_b or in_b)
   end
 
-  return zone.x + left, zone.y + top, zone.w - left - right, zone.h - top - bottom
+  return zx + left, zy + top, zw - left - right, zh - top - bottom
 end
 
 local function find_size_tag(window)
@@ -187,7 +210,7 @@ local function place_window_in_zone(win, zone, mon)
   hl.dispatch(hl.dsp.window.set_prop({ prop = "border_size", value = zone.rules.border_size, window = win_sel }))
 end
 
----@param swap? boolean When true, move all windows currently in the target zone to the dragged window's original zone.
+---@param swap? boolean When true, move windows in the target zone to the dragged window's original zone.
 function M.move_to_zone(swap)
   local origin = drag_origin
   drag_origin = nil
@@ -201,8 +224,9 @@ function M.move_to_zone(swap)
   local ws = mon.active_special_workspace or mon.active_workspace
 
   for _, zone in ipairs(zones_for(mon, ws)) do
-    local gx, gy = mon.x + zone.x, mon.y + zone.y
-    if cursor.x >= gx and cursor.y >= gy and cursor.x <= gx + zone.w and cursor.y <= gy + zone.h then
+    local zx, zy, zw, zh = zone_bounds(zone, mon)
+    local gx, gy = mon.x + zx, mon.y + zy
+    if cursor.x >= gx and cursor.y >= gy and cursor.x <= gx + zw and cursor.y <= gy + zh then
       local active = hl.get_active_window()
       if not active or active.content_type == "game" or not active.floating then
         return
@@ -349,8 +373,6 @@ local function init_zones(zones)
       local ws = hl.get_workspace(zone.workspace)
       mon = ws and ws.monitor
     end
-    local lx, ly, w, h = inset_zone(zone, mon)
-
     zone.rules.float = true
     if zone.monitor ~= nil and zone.rules.monitor == nil then
       zone.rules.monitor = zone.monitor
@@ -358,11 +380,14 @@ local function init_zones(zones)
     if zone.workspace ~= nil and zone.rules.workspace == nil then
       zone.rules.workspace = zone.workspace
     end
-    if zone.rules.size == nil then
-      zone.rules.size = w .. " " .. h
-    end
-    if zone.rules.move == nil then
-      zone.rules.move = lx .. " " .. ly
+    if mon or (zone.w > 1 and zone.h > 1) then
+      local lx, ly, w, h = inset_zone(zone, mon)
+      if zone.rules.size == nil then
+        zone.rules.size = w .. " " .. h
+      end
+      if zone.rules.move == nil then
+        zone.rules.move = lx .. " " .. ly
+      end
     end
   end
 end
@@ -378,15 +403,17 @@ local function scope_key(zone)
   return "global"
 end
 
-local function aspect_diff(z1, z2)
-  local r1 = z1.w / z1.h
-  local r2 = z2.w / z2.h
+local function aspect_diff(z1, z2, mon)
+  local _, _, w1, h1 = zone_bounds(z1, mon)
+  local _, _, w2, h2 = zone_bounds(z2, mon)
+  local r1 = w1 / h1
+  local r2 = w2 / h2
   return math.max(r1 / r2, r2 / r1)
 end
 
--- Map windows between to zones in a new layout.
+-- Map windows between zones in a new layout.
 -- Attempts to map windows to zone by by aspect ratio.
-local function map_zones(old_zones, new_zones, occupied)
+local function map_zones(old_zones, new_zones, occupied, mon)
   local mapping = {}
   local claimed = {}
   local candidates = {}
@@ -394,7 +421,7 @@ local function map_zones(old_zones, new_zones, occupied)
   for oi, oz in ipairs(old_zones) do
     if occupied[oi] then
       for ni, nz in ipairs(new_zones) do
-        local diff = aspect_diff(oz, nz)
+        local diff = aspect_diff(oz, nz, mon)
         if diff <= ASPECT_THRESHOLD then
           table.insert(candidates, { oi = oi, ni = ni, diff = diff })
         end
@@ -419,7 +446,7 @@ local function map_zones(old_zones, new_zones, occupied)
     end
   end
 
-  -- Fallback in relative index order for any occupied zones without a suitable aspect match.
+  -- Fallback to relative index order
   local next_ni = 1
   for oi = 1, #old_zones do
     if occupied[oi] and not mapping[oi] then
@@ -442,11 +469,12 @@ local function unzone_window(win, old_zone, mon)
   local mon_w, mon_h = monitor_size(mon)
   local target_w, target_h = win.size.x, win.size.y
 
+  local _, _, oz_w, oz_h = zone_bounds(old_zone, mon)
   local tag, orig_w, orig_h = find_size_tag(win)
   if tag then
     hl.dispatch(hl.dsp.window.tag({ tag = "-" .. tag, window = win_sel }))
     target_w, target_h = orig_w, orig_h
-  elseif old_zone.w >= mon_w or old_zone.h >= mon_h then
+  elseif oz_w >= mon_w or oz_h >= mon_h then
     target_w = math.floor(target_w * POPOUT_SCALE)
     target_h = math.floor(target_h * POPOUT_SCALE)
   end
@@ -492,7 +520,7 @@ local function reflow_windows(mon, windows, old_zones, incoming)
     end
   end
 
-  local mapping = #old_zones > 0 and map_zones(old_zones, incoming, occupied) or {}
+  local mapping = #old_zones > 0 and map_zones(old_zones, incoming, occupied, mon) or {}
   local filled_by_ws = {}
 
   for _, m in ipairs(matches) do
