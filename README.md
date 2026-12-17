@@ -21,7 +21,7 @@ In `hyprland.lua`, **after** your `hl.config()` call:
 
 ```lua
 local zones = {
-  { x = 1/4,   y = 1/4,   w = 1/2, h = 1/2   }, -- With no workspace/monitor specified, this zone a global default.
+  { x = 1/4,   y = 1/4,   w = 1/2, h = 1/2   }, -- With no workspace/monitor specified, this zone is a global default.
 
   -- When a more specific scope (monitor/workspace) is supplied given, pre-existing
   -- global zones are replaced with whatever zones you define for that scope.
@@ -66,7 +66,7 @@ The most specific zones win: if a workspace has its own zones, only those apply 
 | `zones` | `{}` | List of zones. |
 | `keybinds` | `{}` | See below. |
 | `follow_gaps` | `false` | Apply `general.gaps_in` and `general.gaps_out` around windows in zones. |
-| `follow_reserved` | `false` | Lay zones out around bars and other reserved space, instead of the whole monitor. |
+| `follow_reserved` | `false` | Lay out zones around bars and other reserved space, instead of the whole monitor. |
 | `fill_empty_zones` | `true` | When switching to a layout with more zones, fill the empty ones with other floating windows on the same workspace, most recently focused first. Use `ignore_window` to exclude dialogs or scratchpads. |
 | `rounding` | `decoration.rounding` | Global rounding of windows in zones. Can be overwritten in zone `rules`. |
 | `border_size` | `general.border_size` | Global border size of windows in zones. Can be overwritten in zone `rules`. |
