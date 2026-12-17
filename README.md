@@ -4,7 +4,7 @@ Simple mouse-tiling for [Hyprland](https://hypr.land), entirely in lua.
 
 ## Install
 
-### With `hyprplug`
+### With [hyprplug](https://github.com/lichie567/hyprplug)
 
 Add this to your `hyprland.lua`:
 ```lua
