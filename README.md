@@ -21,6 +21,10 @@ In `hyprland.lua`, **after** your `hl.config()` call:
 
 ```lua
 local zones = {
+  { x = 1/4,   y = 1/4,   w = 1/2, h = 1/2   }, -- With no workspace/monitor specified, this zone a global default.
+
+  -- When a more specific scope (monitor/workspace) is supplied given, pre-existing
+  -- global zones are replaced with whatever zones you define for that scope.
   { monitor   = "DP-1", x = 0,   y = 0,   w = 0.5, h = 1   }, -- Monitor DP-1 has two zones, a vertical split.
   { monitor   = "DP-1", x = 0.5, y = 0,   w = 0.5, h = 1   },
   { workspace = "1",    x = 0,   y = 0,   w = 0.5, h = 1   }, -- Workspace 1 has 3 zones, a vertical and horizontal split.
@@ -40,6 +44,8 @@ require("hyprzone").setup({
 	},
 })
 ```
+
+**Note**: It is recommended to call hyprzone's `setup()` *after* `hl.config()` and setting your binds, but before defining your window rules.
 
 ## Zones
 
@@ -86,7 +92,7 @@ end
 
 ## Launching windows in zones
 
-`setup()` fills in each zone's `rules` with the window rules that place a window there: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. Merge them into a window rule to always open an app in a specific zone:
+`setup()` injects window rules into a supplied `zone`'s `rules` table: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. This lets you easily create window rules that launch specific applications in a specified zone:
 
 ```lua
 local function window_rule(t1, t2)
@@ -103,6 +109,7 @@ window_rule({
 	match = { class = "^(librewolf)|(helium)$" },
 }, zones[1].rules)
 ```
+
 
 ## Switching layouts
 
