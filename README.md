@@ -33,15 +33,15 @@ local zones = {
 }
 
 require("hyprzone").setup({
-	zones = zones,
-	rounding = 0,
-	follow_gaps = false,
-	keybinds = {
-		move_to_zone = "SUPER + Z",
-		drag         = "SUPER + mouse:272",
-		drag_to_zone = "SUPER + SHIFT + mouse:272",
-		drag_swap    = "SUPER + ALT + mouse:272",
-	},
+  zones = zones,
+  rounding = 0,
+  follow_gaps = false,
+  keybinds = {
+    move_to_zone = "SUPER + Z",
+    drag         = "SUPER + mouse:272",
+    drag_to_zone = "SUPER + SHIFT + mouse:272",
+    drag_swap    = "SUPER + ALT + mouse:272",
+  },
 })
 ```
 
@@ -96,17 +96,17 @@ end
 
 ```lua
 local function window_rule(t1, t2)
-	if t2 then
-		for k, v in pairs(t2) do
-			t1[k] = v
-		end
-	end
-	hl.window_rule(t1)
+  if t2 then
+    for k, v in pairs(t2) do
+      t1[k] = v
+    end
+  end
+  hl.window_rule(t1)
 end
 
 window_rule({
-	name = "browser",
-	match = { class = "^(librewolf)|(helium)$" },
+  name = "browser",
+  match = { class = "^(librewolf)|(helium)$" },
 }, zones[1].rules)
 ```
 
