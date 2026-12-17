@@ -1,4 +1,4 @@
-# HyprZone
+# hyprzone
 
 Simple mouse-tiling for [Hyprland](https://hypr.land), entirely in lua.
 
@@ -21,14 +21,15 @@ In `hyprland.lua`, **after** your `hl.config()` call:
 
 ```lua
 local zones = {
-  { x = 1/4,   y = 1/4,   w = 1/2, h = 1/2   }, -- With no workspace/monitor specified, this zone is a global default.
+  -- With no workspace/monitor specified, this zone is a global default.
+  { x = 1/4, y = 1/4, w = 1/2, h = 1/2 },  -- Single zone covering the center 50% of the screen.
 
   -- When a more specific scope (monitor/workspace) is supplied given, pre-existing
   -- global zones are replaced with whatever zones you define for that scope.
   { monitor   = "DP-1", x = 0,   y = 0,   w = 0.5, h = 1   }, -- Monitor DP-1 has two zones, a vertical split.
   { monitor   = "DP-1", x = 0.5, y = 0,   w = 0.5, h = 1   },
-  { workspace = "1",    x = 0,   y = 0,   w = 0.5, h = 1   }, -- Workspace 1 has 3 zones, a vertical and horizontal split.
-  { workspace = "1",    x = 0.5, y = 0,   w = 0.5, h = 0.5 },
+  { workspace = "1",    x = 0,   y = 0,   w = 0.5, h = 1   }, -- Workspace "1" has three zones: a column on
+  { workspace = "1",    x = 0.5, y = 0,   w = 0.5, h = 0.5 }, -- the left and a two window stack on the right.
   { workspace = "1",    x = 0.5, y = 0.5, w = 0.5, h = 0.5 },
 }
 
@@ -92,7 +93,7 @@ end
 
 ## Launching windows in zones
 
-`setup()` injects window rules into a supplied `zone`'s `rules` table: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. This lets you easily create window rules that launch specific applications in a specified zone:
+`setup()` injects window rules into supplied zones' `rules` table: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. This lets you easily create window rules that launch specific applications in a specified zone:
 
 ```lua
 local function window_rule(t1, t2)
@@ -110,6 +111,7 @@ window_rule({
 }, zones[1].rules)
 ```
 
+**Note**: The zone `rules` are only injected during a call to `setup()` with a `zones` table supplied in options, or when calling `switch_layout()` to a new zone layout. If you define window rules like in the example above, make sure the zones you reference have had their `rules` inititialized.
 
 ## Switching layouts
 
