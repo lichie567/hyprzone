@@ -2,13 +2,16 @@
 
 Mouse-driven window zones for [Hyprland](https://hypr.land), written entirely in Lua.
 
-Define zones on your screen, then drag floating windows into them. Windows snap to the zone, and get their original size back when you drag them out.
-
-## Requirements
-
-Hyprland with Lua configuration. Developed against 0.57.
-
 ## Install
+
+### With `hyprplug`
+
+Add this to your `hyprland.lua`:
+```lua
+require("hyprplug").add("https://github.com/lichie567/hyprzone")
+```
+
+### Manual installation
 
 Copy `lua/hyprzone.lua` to `~/.config/hypr/hyprzone.lua`.
 
@@ -17,32 +20,34 @@ Copy `lua/hyprzone.lua` to `~/.config/hypr/hyprzone.lua`.
 In `hyprland.lua`, **after** your `hl.config()` call:
 
 ```lua
-local hyprzone = require("hyprzone")
-
 local zones = {
-  { x = 0,   y = 0, w = 0.5, h = 1 },
-  { x = 0.5, y = 0, w = 0.5, h = 1 },
+  { monitor   = "DP-1", x = 0,   y = 0,   w = 0.5, h = 1   }, -- Monitor DP-1 has two zones, a vertical split.
+  { monitor   = "DP-1", x = 0.5, y = 0,   w = 0.5, h = 1   },
+  { workspace = "1",    x = 0,   y = 0,   w = 0.5, h = 1   }, -- Workspace 1 has 3 zones, a vertical and horizontal split.
+  { workspace = "1",    x = 0.5, y = 0,   w = 0.5, h = 0.5 },
+  { workspace = "1",    x = 0.5, y = 0.5, w = 0.5, h = 0.5 },
 }
 
-hyprzone.setup({
-  zones = zones,
-  follow_gaps = true,
-  keybinds = {
-    drag_to_zone = "SUPER + mouse:272",
-    drag_swap = "SUPER + SHIFT + mouse:272",
-  },
+require("hyprzone").setup({
+	zones = zones,
+	rounding = 0,
+	follow_gaps = false,
+	keybinds = {
+		move_to_zone = "SUPER + Z",
+		drag         = "SUPER + mouse:272",
+		drag_to_zone = "SUPER + SHIFT + mouse:272",
+		drag_swap    = "SUPER + ALT + mouse:272",
+	},
 })
 ```
-
-Remove any existing binds on the same keys, such as the default `SUPER + mouse:272`. HyprZone only moves floating windows. Tiled windows drag as usual.
 
 ## Zones
 
 | Field | Description |
 | --- | --- |
-| `x`, `y` | Position on the monitor. Values from 0 up to (not including) 1 are fractions, anything else is pixels. |
-| `w`, `h` | Size. Values up to and including 1 are fractions, anything else is pixels. |
-| `monitor` | Only use this zone on this monitor, e.g. `"DP-1"`. |
+| `x`, `y` | Position of zone's top left corner. Can be values in pixels or decimal `0.0 - 1.0`. |
+| `w`, `h` | Size. Can be values in pixels or decimal `0.0 - 1.0`. |
+| `monitor` | Only use this zone on this monitor, accepts any Hyprland monitor selector, e.g. `"DP-1"`. |
 | `workspace` | Only use this zone on this workspace, e.g. `1` or `"special:magic"`. |
 | `rules` | Window rule overrides, e.g. `{ rounding = 0 }`. See [Launching windows in zones](#launching-windows-in-zones). |
 
@@ -57,15 +62,15 @@ The most specific zones win: if a workspace has its own zones, only those apply 
 | `follow_gaps` | `false` | Apply `general.gaps_in` and `general.gaps_out` around windows in zones. |
 | `follow_reserved` | `false` | Lay zones out around bars and other reserved space, instead of the whole monitor. |
 | `fill_empty_zones` | `true` | When switching to a layout with more zones, fill the empty ones with other floating windows on the same workspace, most recently focused first. Use `ignore_window` to exclude dialogs or scratchpads. |
-| `rounding` | `decoration.rounding` | Rounding of windows in zones. |
-| `border_size` | `general.border_size` | Border size of windows in zones. |
+| `rounding` | `decoration.rounding` | Global rounding of windows in zones. Can be overwritten in zone `rules`. |
+| `border_size` | `general.border_size` | Global border size of windows in zones. Can be overwritten in zone `rules`. |
 | `ignore_window` | none | Function that returns `true` for windows HyprZone should leave alone. |
 
-For example, to ignore picture-in-picture windows:
 
+For example, to ignore windows with content_type "game":
 ```lua
 ignore_window = function(window)
-  return window.title == "Picture-in-Picture"
+  return window.content_type == "game"
 end
 ```
 
@@ -78,25 +83,26 @@ end
 | `drag_swap` | Like `drag_to_zone`, but windows already in that zone move to the one you dragged from. |
 | `move_to_zone` | Move the active window to the zone under the cursor. |
 
-The drag keybinds need a mouse button, such as `mouse:272` (left click). Include a modifier, or normal clicks stop working.
 
 ## Launching windows in zones
 
-`setup()` fills in each zone's `rules` with the window rules that place a window there: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. Merge them into a window rule to open an app in a zone:
+`setup()` fills in each zone's `rules` with the window rules that place a window there: `float`, `move`, `size`, `rounding`, `border_size`, and `monitor` or `workspace` if the zone has them. Merge them into a window rule to always open an app in a specific zone:
 
 ```lua
-local function open_in_zone(zone, match)
-  local rule = { match = match }
-  for key, value in pairs(zone.rules) do
-    rule[key] = value
-  end
-  hl.window_rule(rule)
+local function window_rule(t1, t2)
+	if t2 then
+		for k, v in pairs(t2) do
+			t1[k] = v
+		end
+	end
+	hl.window_rule(t1)
 end
 
-open_in_zone(zones[1], { class = "firefox" })
+window_rule({
+	name = "browser",
+	match = { class = "^(librewolf)|(helium)$" },
+}, zones[1].rules)
 ```
-
-With `follow_reserved`, these rules only account for bars if the zone has a `monitor`, and only bars that were running when the config was loaded. After logging in, run `hyprctl reload` once your bar has started.
 
 ## Switching layouts
 
@@ -105,17 +111,11 @@ With `follow_reserved`, these rules only account for bars if the zone has a `mon
 ```lua
 hl.bind("SUPER + F1", function()
   hyprzone.switch_layout({
-    { x = 0, y = 0, w = 0.25, h = 1 },
-    { x = 0.25, y = 0, w = 0.5, h = 1 },
+    { x = 0,    y = 0, w = 0.25, h = 1 },
+    { x = 0.25, y = 0, w = 0.5,  h = 1 },
     { x = 0.75, y = 0, w = 0.25, h = 1 },
   })
 end)
 ```
 
 New zones replace those with the same monitor or workspace, and other zones stay. Pass `true` as the second argument to replace everything. Reloading the config goes back to the zones given to `setup()`.
-
-## Troubleshooting
-
-- **"ignoring zone N"**: a zone has a missing or invalid `x`, `y`, `w` or `h`. Use `0.5`, not `"50%"`.
-- **"border or rounding changed after setup()"**: move `setup()` below `hl.config()`.
-- **A window keeps the global border or rounding after leaving a zone**: HyprZone resets windows to `general.border_size` and `decoration.rounding` when they leave a zone, which overrides your own window rules for that window. List it in `ignore_window` to avoid this.
