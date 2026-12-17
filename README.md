@@ -1,6 +1,6 @@
 # HyprZone
 
-Mouse-driven window zones for [Hyprland](https://hypr.land), written entirely in Lua.
+HyprZone: Simple mouse-tiling for [Hyprland](https://hypr.land), entirely in lua.
 
 ## Install
 
