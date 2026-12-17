@@ -1,6 +1,6 @@
 # HyprZone
 
-HyprZone: Simple mouse-tiling for [Hyprland](https://hypr.land), entirely in lua.
+Simple mouse-tiling for [Hyprland](https://hypr.land), entirely in lua.
 
 ## Install
 
