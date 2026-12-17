@@ -1,10 +1,10 @@
 --- HyprZone: Simple mouse-tiling for Hyprland, entirely in lua.
 
 ---@class HyprZone.Keybinds
----@field move_to_zone? string
----@field drag? string
----@field drag_to_zone? string
----@field drag_swap? string
+---@field move_to_zone? string Move the active window to the zone under the cursor.
+---@field drag? string Drag a window, restoring its original size if it was in a zone.
+---@field drag_to_zone? string Drag a window and drop it into the zone under the cursor.
+---@field drag_swap? string Like drag_to_zone, but swaps places with windows already in that zone.
 
 ---@class HyprZone.Zone
 ---@field monitor? HL.MonitorSelector Optional monitor selector
@@ -13,14 +13,16 @@
 ---@field y number Monitor-local Y offset (pixels, or 0-1 fraction of monitor height).
 ---@field w number Zone width (pixels, or 0-1 fraction of monitor width).
 ---@field h number Zone height (pixels, or 0-1 fraction of monitor height).
----@field rules? table<string, any> Optional window rule overrides; defaults are injected during setup().
+---@field rules? table<string, any> Window rule overrides. setup() fills in the rest, ready to merge into hl.window_rule().
 
 ---@class HyprZone.Config
 ---@field zones? HyprZone.Zone[]
 ---@field keybinds? HyprZone.Keybinds
 ---@field follow_gaps? boolean Follow Hyprland's general.gaps_in and general.gaps_out settings.
----@field rounding? integer|HL.Corners|nil Default rounding for all zones (nil infers decoration.rounding).
----@field border_size? integer|nil Default border size for all zones (nil infers general.border_size).
+---@field follow_reserved? boolean Lay zones out around bars and other reserved screen space.
+---@field fill_empty_zones? boolean Let switch_layout() pull other floating windows into newly added zones.
+---@field rounding? integer|HL.Corners Default rounding for all zones (nil infers decoration.rounding).
+---@field border_size? integer Default border size for all zones (nil infers general.border_size).
 ---@field ignore_window? fun(w: HL.Window): boolean Predicate for windows to leave untouched.
 
 local M = {}
@@ -28,56 +30,74 @@ local M = {}
 local TAG_PREFIX = "hz:"
 local ASPECT_THRESHOLD = 1.5
 local POPOUT_SCALE = 0.80
+local NO_GAPS = { top = 0, right = 0, bottom = 0, left = 0 }
 
+-- Field names for each axis, so that horizontal and vertical layout share the same math.
+local AXES = {
+  { pos = "x", size = "w", near = "left", far = "right" },
+  { pos = "y", size = "h", near = "top", far = "bottom" },
+}
+
+-- Defaults, overridden by the options given to setup().
 ---@type HyprZone.Config
-local defaults = {
+local config = {
   zones = {},
-  follow_gaps = false,
-  rounding = nil,
-  border_size = nil,
   keybinds = {},
+  follow_gaps = false,
+  follow_reserved = false,
+  fill_empty_zones = true,
   ignore_window = function(_)
     return false
   end,
 }
 
----@type HyprZone.Config
-local config = nil
 local drag_origin = nil
 
+local function notify(text)
+  hl.notification.create({ text = "HyprZone: " .. text, timeout = 10000, icon = "warning" })
+end
+
+local function dispatch(action, win, args)
+  args.window = "address:" .. win.address
+  hl.dispatch(hl.dsp.window[action](args))
+end
+
+local function round(n)
+  return math.floor(n + 0.5)
+end
+
+local function contains(point, x, y, w, h)
+  return point.x >= x and point.x <= x + w and point.y >= y and point.y <= y + h
+end
+
+local function visible_workspace(mon)
+  return mon.active_special_workspace or mon.active_workspace
+end
+
 local function workspace_matches(selector, ws)
-  if not ws then
-    return false
-  end
   local target = hl.get_workspace(selector)
-  return target ~= nil and target.addressable_name == ws.addressable_name
+  return target ~= nil and ws ~= nil and target.addressable_name == ws.addressable_name
 end
 
 local function monitor_matches(selector, mon)
-  if not mon then
-    return false
-  end
   local target = hl.get_monitor(selector)
   return target ~= nil and target.name == mon.name
 end
 
 -- Returns the zones applicable to (mon, ws) by precedence:
 -- workspace-scoped > monitor-scoped > global (unscoped).
-local function zones_for(mon, ws)
+local function zones_for(zones, mon, ws)
   local ws_zones, mon_zones, global_zones = {}, {}, {}
-  for _, zone in ipairs(config.zones) do
+  for _, zone in ipairs(zones) do
+    local on_monitor = zone.monitor == nil or monitor_matches(zone.monitor, mon)
     if zone.workspace ~= nil then
-      if workspace_matches(zone.workspace, ws) then
-        if zone.monitor == nil or monitor_matches(zone.monitor, mon) then
-          table.insert(ws_zones, zone)
-        end
+      if on_monitor and workspace_matches(zone.workspace, ws) then
+        table.insert(ws_zones, zone)
       end
-    elseif zone.monitor ~= nil then
-      if monitor_matches(zone.monitor, mon) then
-        table.insert(mon_zones, zone)
-      end
-    else
+    elseif zone.monitor == nil then
       table.insert(global_zones, zone)
+    elseif on_monitor then
+      table.insert(mon_zones, zone)
     end
   end
 
@@ -89,129 +109,194 @@ local function zones_for(mon, ws)
   return global_zones
 end
 
-local function unpack_gap(g)
-  if type(g) == "table" then
-    return g.top or 0, g.right or 0, g.bottom or 0, g.left or 0
-  end
-  local n = g or 0
-  return n, n, n, n
+local function is_fraction(pos)
+  return pos >= 0 and pos < 1
 end
 
-local function monitor_size(mon)
+local function reserved_space(mon)
+  return config.follow_reserved and mon and mon.reserved or NO_GAPS
+end
+
+-- Returns the inner and outer gaps to leave around windows.
+local function zone_gaps()
+  if config.follow_gaps then
+    return hl.get_config("general.gaps_in"), hl.get_config("general.gaps_out")
+  end
+  return NO_GAPS, NO_GAPS
+end
+
+-- Global rectangle that zones on this monitor are laid out in.
+local function zone_area(mon)
   local w, h = mon.width, mon.height
   if mon.transform % 2 == 1 then
     w, h = h, w
   end
-  return w / mon.scale, h / mon.scale
+  local reserved = reserved_space(mon)
+  return {
+    x = mon.x + reserved.left,
+    y = mon.y + reserved.top,
+    w = w / mon.scale - reserved.left - reserved.right,
+    h = h / mon.scale - reserved.top - reserved.bottom,
+  }
 end
 
-local function resolve_axis(pos, size, total)
-  local pos_frac = pos >= 0 and pos < 1
-  local size_frac = size > 0 and size <= 1
-  local p = pos_frac and math.floor(pos * total + 0.5) or pos
-  if size_frac then
-    local end_p = pos_frac and math.floor((pos + size) * total + 0.5) or (p + math.floor(size * total + 0.5))
-    return p, end_p - p
+-- Global rectangle of a zone, in pixels.
+local function zone_rect(zone, mon)
+  local area, rect = zone_area(mon), {}
+  for _, axis in ipairs(AXES) do
+    local pos, size, total = zone[axis.pos], zone[axis.size], area[axis.size]
+    local first = is_fraction(pos) and pos * total or pos
+    local last = first + (size <= 1 and size * total or size)
+    rect[axis.pos] = area[axis.pos] + round(first)
+    rect[axis.size] = round(last) - round(first)
   end
-  return p, size
+  return rect
 end
 
--- Resolves monitor-local (x, y, w, h) to integer pixels (supports 0-1 fractions of monitor dimensions).
-local function zone_bounds(zone, mon)
-  if not mon then
-    return zone.x, zone.y, zone.w, zone.h
+-- Global rectangle of a window placed in a zone: the zone minus its border and gaps.
+local function window_rect(zone, mon)
+  local area, rect = zone_area(mon), zone_rect(zone, mon)
+  local gaps_in, gaps_out = zone_gaps()
+  for _, axis in ipairs(AXES) do
+    local first, last = rect[axis.pos], rect[axis.pos] + rect[axis.size]
+    local near = first <= area[axis.pos] and gaps_out or gaps_in
+    local far = last >= area[axis.pos] + area[axis.size] and gaps_out or gaps_in
+    first = first + near[axis.near] + zone.rules.border_size
+    last = last - far[axis.far] - zone.rules.border_size
+    rect[axis.pos], rect[axis.size] = first, last - first
   end
-  local mon_w, mon_h = monitor_size(mon)
-  local x, w = resolve_axis(zone.x, zone.w, mon_w)
-  local y, h = resolve_axis(zone.y, zone.h, mon_h)
-  return x, y, w, h
+  return rect
 end
 
--- Returns monitor-local (x, y, w, h) adjusted for window border size and gaps.
-local function inset_zone(zone, mon)
-  local zx, zy, zw, zh = zone_bounds(zone, mon)
-  local border = (zone.rules and zone.rules.border_size) or config.border_size or hl.get_config("general.border_size") or 0
-  local left, top, right, bottom = border, border, border, border
+-- Returns rules describing zone rect as `move` and `size` window rules.
+local function rule_geometry(zone)
+  local mon = config.follow_reserved and zone.monitor and hl.get_monitor(zone.monitor) or nil
+  local reserved = reserved_space(mon)
+  local gaps_in, gaps_out = zone_gaps()
+  local move, size = {}, {}
+  for i, axis in ipairs(AXES) do
+    local total = ("(monitor_%s-%s)"):format(axis.size, reserved[axis.near] + reserved[axis.far])
+    local pos, length = zone[axis.pos], zone[axis.size]
+    local first = is_fraction(pos) and pos .. "*" .. total or pos
+    local last = ("rint(%s+%s)"):format(first, length <= 1 and length .. "*" .. total or length)
+    first = ("rint(%s)"):format(first)
 
-  if config.follow_gaps then
-    local in_t, in_r, in_b, in_l = unpack_gap(hl.get_config("general.gaps_in"))
-    local out_t, out_r, out_b, out_l = unpack_gap(hl.get_config("general.gaps_out"))
-    local mon_w, mon_h
-    if mon then
-      mon_w, mon_h = monitor_size(mon)
+    local near = (pos <= 0 and gaps_out or gaps_in)[axis.near] + zone.rules.border_size
+    local far = ("(%s>=%s?%s:%s)"):format(last, total, gaps_out[axis.far], gaps_in[axis.far])
+    move[i] = ("%s+%s"):format(first, reserved[axis.near] + near)
+    size[i] = ("%s-%s-%s-%s"):format(last, first, far, near + zone.rules.border_size)
+  end
+  return table.concat(move, " "), table.concat(size, " ")
+end
+
+local function is_managed(win)
+  return win.floating and win.fullscreen == 0 and not config.ignore_window(win)
+end
+
+-- Returns the zone a window is sitting in, and its index.
+local function find_zone(win, zones, mon)
+  for i, zone in ipairs(zones) do
+    local rect = window_rect(zone, mon)
+    -- Window geometry is truncated to whole pixels, so allow for being one off.
+    local offset = math.max(
+      math.abs(win.at.x - rect.x),
+      math.abs(win.at.y - rect.y),
+      math.abs(win.size.x - rect.w),
+      math.abs(win.size.y - rect.h)
+    )
+    if offset <= 1 then
+      return zone, i
     end
-
-    left = left + (zx <= 0 and out_l or in_l)
-    top = top + (zy <= 0 and out_t or in_t)
-    right = right + ((mon_w and zx + zw >= mon_w) and out_r or in_r)
-    bottom = bottom + ((mon_h and zy + zh >= mon_h) and out_b or in_b)
   end
-
-  return zx + left, zy + top, zw - left - right, zh - top - bottom
+  return nil
 end
 
-local function find_size_tag(window)
-  for _, tag in ipairs(window.tags or {}) do
+-- Topmost floating window under the cursor.
+local function hovered_window()
+  local cursor, mon = hl.get_cursor_pos(), hl.get_monitor_at_cursor()
+  if not cursor or not mon then
+    return nil
+  end
+
+  -- Hyprland lists windows from bottom to top, so the last match is the topmost.
+  local hovered = nil
+  for _, win in ipairs(hl.get_workspace_windows(visible_workspace(mon))) do
+    if win.floating and win.visible and contains(cursor, win.at.x, win.at.y, win.size.x, win.size.y) then
+      hovered = win
+    end
+  end
+  return hovered
+end
+
+local function find_size_tag(win)
+  for _, tag in ipairs(win.tags) do
     local w, h = tag:match("^" .. TAG_PREFIX .. "(%d+)x(%d+)$")
-    if w and h then
+    if w then
       return tag, tonumber(w), tonumber(h)
     end
   end
   return nil
 end
 
-local function focus_hovered_window()
-  local cursor = hl.get_cursor_pos()
-  if not cursor then
-    return
-  end
-
-  local mon = hl.get_monitor_at_cursor()
-  local ws = (mon and mon.active_workspace) or hl.get_active_workspace()
-  if not ws then
-    return
-  end
-
-  local focus_id = nil
-  local hovered = nil
-  for _, w in pairs(hl.get_workspace_windows(ws)) do
-    if cursor.x >= w.at.x and cursor.x <= w.at.x + w.size.x and cursor.y >= w.at.y and cursor.y <= w.at.y + w.size.y then
-      if not focus_id or w.focus_history_id < focus_id then
-        focus_id = w.focus_history_id
-        hovered = w
-      end
-    end
-  end
-
-  if hovered then
-    hl.dispatch(hl.dsp.focus({ window = "address:" .. hovered.address }))
-    hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top" }))
+local function remember_size(win)
+  if not find_size_tag(win) then
+    dispatch("tag", win, { tag = "+" .. TAG_PREFIX .. win.size.x .. "x" .. win.size.y })
   end
 end
 
-local function find_window_zone(win)
-  if not win.monitor then
-    return nil
+local function rounding_prop(rounding)
+  if type(rounding) ~= "table" then
+    return rounding
   end
-  local mon = win.monitor
-  for _, zone in ipairs(zones_for(mon, win.workspace)) do
-    local lx, ly, w, h = inset_zone(zone, mon)
-    if win.at.x == mon.x + lx and win.at.y == mon.y + ly and win.size.x == w and win.size.y == h then
-      return zone
-    end
-  end
-  return nil
+  local r = rounding
+  return ("%d %d %d %d"):format(r.top_left or 0, r.top_right or 0, r.bottom_right or 0, r.bottom_left or 0)
 end
 
-local function place_window_in_zone(win, zone, mon)
-  local win_sel = "address:" .. win.address
-  local lx, ly, w, h = inset_zone(zone, mon)
-  local gx, gy = mon.x + lx, mon.y + ly
+local function set_style(win, rounding, border_size)
+  dispatch("set_prop", win, { prop = "rounding", value = rounding_prop(rounding) })
+  dispatch("set_prop", win, { prop = "border_size", value = border_size })
+end
 
-  hl.dispatch(hl.dsp.window.resize({ x = w, y = h, relative = false, window = win_sel }))
-  hl.dispatch(hl.dsp.window.move({ x = gx, y = gy, relative = false, window = win_sel }))
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "rounding", value = zone.rules.rounding, window = win_sel }))
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "border_size", value = zone.rules.border_size, window = win_sel }))
+local function enter_zone(win, zone, mon)
+  local rect = window_rect(zone, mon)
+  dispatch("resize", win, { x = rect.w, y = rect.h })
+  dispatch("move", win, { x = rect.x, y = rect.y })
+  set_style(win, zone.rules.rounding, zone.rules.border_size)
+end
+
+local function leave_zone(win)
+  local tag, w, h = find_size_tag(win)
+  if tag then
+    dispatch("tag", win, { tag = "-" .. tag })
+    dispatch("resize", win, { x = w, y = h })
+  end
+  set_style(win, hl.get_config("decoration.rounding"), hl.get_config("general.border_size"))
+  return w, h
+end
+
+-- Moves a window whose zone is gone to the center of the monitor.
+local function pop_out(win, old_zone, mon)
+  local area, rect = zone_area(mon), zone_rect(old_zone, mon)
+  local w, h = leave_zone(win)
+  if not w then
+    w, h = win.size.x, win.size.y
+    if rect.w >= area.w or rect.h >= area.h then
+      w, h = math.floor(w * POPOUT_SCALE), math.floor(h * POPOUT_SCALE)
+      dispatch("resize", win, { x = w, y = h })
+    end
+  end
+  dispatch("move", win, { x = math.floor(area.x + (area.w - w) / 2), y = math.floor(area.y + (area.h - h) / 2) })
+  dispatch("alter_zorder", win, { mode = "top" })
+end
+
+-- Sends the windows in `zone` to the zone the dragged window came from.
+local function swap_out(origin, zone, mon, ws)
+  for _, win in ipairs(hl.get_workspace_windows(ws)) do
+    if win.address ~= origin.address and not win.pinned and is_managed(win) and find_zone(win, { zone }, mon) then
+      dispatch("move", win, { workspace = origin.workspace, follow = false })
+      enter_zone(win, origin.zone, origin.monitor)
+    end
+  end
 end
 
 ---@param swap? boolean When true, move windows in the target zone to the dragged window's original zone.
@@ -219,204 +304,129 @@ function M.move_to_zone(swap)
   local origin = drag_origin
   drag_origin = nil
 
-  local cursor = hl.get_cursor_pos()
-  local mon = hl.get_monitor_at_cursor()
-  if not cursor or not mon then
+  local win, cursor, mon = hl.get_active_window(), hl.get_cursor_pos(), hl.get_monitor_at_cursor()
+  if not win or not cursor or not mon or not is_managed(win) then
     return
   end
 
-  local ws = mon.active_special_workspace or mon.active_workspace
-
-  for _, zone in ipairs(zones_for(mon, ws)) do
-    local zx, zy, zw, zh = zone_bounds(zone, mon)
-    local gx, gy = mon.x + zx, mon.y + zy
-    if cursor.x >= gx and cursor.y >= gy and cursor.x <= gx + zw and cursor.y <= gy + zh then
-      local active = hl.get_active_window()
-      if not active or config.ignore_window(active) or not active.floating then
-        return
-      end
-
-      local lx, ly, w, h = inset_zone(zone, mon)
-
-      local same_slot = origin and origin.zone == zone and origin.monitor and origin.monitor.name == mon.name
-      if swap == true and origin and origin.address == active.address and not same_slot then
-        local old_zone = origin.zone
-        local old_mon = origin.monitor
-        local old_ws = origin.workspace
-        if old_mon and ws then
-          local zone_gx, zone_gy = mon.x + lx, mon.y + ly
-          local cross_ws = old_ws and old_ws.addressable_name ~= ws.addressable_name
-          local displaced = {}
-
-          for _, win in pairs(hl.get_workspace_windows(ws)) do
-            if
-              win.address ~= active.address
-              and win.floating
-              and win.mapped
-              and not config.ignore_window(win)
-              and (win.fullscreen or 0) == 0
-              and not win.pinned
-              and win.at.x == zone_gx
-              and win.at.y == zone_gy
-              and win.size.x == w
-              and win.size.y == h
-            then
-              table.insert(displaced, win)
-            end
-          end
-
-          for _, win in ipairs(displaced) do
-            if cross_ws then
-              hl.dispatch(hl.dsp.window.move({
-                workspace = old_ws,
-                follow = false,
-                window = "address:" .. win.address,
-              }))
-            end
-            place_window_in_zone(win, old_zone, old_mon)
-          end
+  local ws = visible_workspace(mon)
+  for _, zone in ipairs(zones_for(config.zones, mon, ws)) do
+    local rect = zone_rect(zone, mon)
+    if contains(cursor, rect.x, rect.y, rect.w, rect.h) then
+      if swap and origin and origin.zone and origin.address == win.address then
+        local same_place = origin.zone == zone and origin.monitor.name == mon.name
+        if not same_place then
+          swap_out(origin, zone, mon, ws)
         end
       end
-
-      if not find_size_tag(active) then
-        local size_tag = TAG_PREFIX .. active.size.x .. "x" .. active.size.y
-        hl.dispatch(hl.dsp.window.tag({ tag = "+" .. size_tag }))
-      end
-
-      if ws and ws.special then
-        hl.dispatch(hl.dsp.window.move({ workspace = ws }))
-      else
-        hl.dispatch(hl.dsp.window.move({ monitor = mon.name }))
-      end
-      hl.dispatch(hl.dsp.window.resize({ x = w, y = h, relative = false }))
-      hl.dispatch(hl.dsp.window.move({ x = mon.x + lx, y = mon.y + ly, relative = false }))
-      hl.dispatch(hl.dsp.window.set_prop({ prop = "rounding", value = zone.rules.rounding }))
-      hl.dispatch(hl.dsp.window.set_prop({ prop = "border_size", value = zone.rules.border_size }))
+      remember_size(win)
+      dispatch("move", win, { workspace = ws })
+      enter_zone(win, zone, mon)
       return
     end
   end
 end
 
-local function drag()
+local function begin_drag()
   drag_origin = nil
-  focus_hovered_window()
-
-  local active = hl.get_active_window()
-  if not active or config.ignore_window(active) or not active.floating then
+  local win = hovered_window()
+  if not win or config.ignore_window(win) then
     return
   end
 
-  local origin_zone = find_window_zone(active)
-  if origin_zone then
-    drag_origin = {
-      address = active.address,
-      zone = origin_zone,
-      monitor = active.monitor,
-      workspace = active.workspace,
-    }
-  end
-
-  local tag, w, h = find_size_tag(active)
-  if tag then
-    hl.dispatch(hl.dsp.window.tag({ tag = "-" .. tag }))
-    hl.dispatch(hl.dsp.window.resize({ x = w, y = h, relative = false }))
-  end
-
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "rounding", value = hl.get_config("decoration.rounding") }))
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "border_size", value = hl.get_config("general.border_size") }))
-end
-
-local function init_binds(keybinds)
-  if keybinds then
-    if keybinds.drag then
-      hl.bind(keybinds.drag, drag)
-      hl.bind(keybinds.drag, hl.dsp.window.drag(), { mouse = true })
-    end
-    if keybinds.drag_to_zone then
-      hl.bind(keybinds.drag_to_zone, drag)
-      hl.bind(keybinds.drag_to_zone, hl.dsp.window.drag(), { mouse = true })
-      hl.bind(keybinds.drag_to_zone, M.move_to_zone, { release = true })
-    end
-    if keybinds.drag_swap then
-      hl.bind(keybinds.drag_swap, drag)
-      hl.bind(keybinds.drag_swap, hl.dsp.window.drag(), { mouse = true })
-      hl.bind(keybinds.drag_swap, function()
-        M.move_to_zone(true)
-      end, { release = true })
-    end
-    if keybinds.move_to_zone then
-      hl.bind(keybinds.move_to_zone, M.move_to_zone)
+  local mon, ws = win.monitor, win.workspace
+  drag_origin = { address = win.address, monitor = mon, workspace = ws }
+  if is_managed(win) then
+    drag_origin.zone = find_zone(win, zones_for(config.zones, mon, ws), mon)
+    if drag_origin.zone or find_size_tag(win) then
+      leave_zone(win)
     end
   end
 end
 
+-- Without the drag_origin check, dragging the empty desktop would move the last focused window.
+local function drop(swap)
+  local win = hl.get_active_window()
+  if drag_origin and win and win.address == drag_origin.address then
+    M.move_to_zone(swap)
+  end
+end
+
+local function bind_drag(key, on_release)
+  if not key then
+    return
+  end
+  hl.bind(key, begin_drag)
+  hl.bind(key, hl.dsp.window.drag(), { mouse = true })
+  if on_release then
+    hl.bind(key, on_release, { release = true })
+  end
+end
+
+-- Returns the rounding and border size of zones that don't set their own.
+local function default_style()
+  return config.rounding or hl.get_config("decoration.rounding"), config.border_size or hl.get_config("general.border_size")
+end
+
+local function is_valid_zone(zone)
+  for _, axis in ipairs(AXES) do
+    local pos, size = zone[axis.pos], zone[axis.size]
+    if type(pos) ~= "number" or type(size) ~= "number" or size <= 0 then
+      return false
+    end
+  end
+  return true
+end
+
+-- Fills in each zone's window rules, and returns the valid zones.
 local function init_zones(zones)
-  local default_rounding = config.rounding
-  if default_rounding == nil then
-    default_rounding = hl.get_config("decoration.rounding")
-  end
+  local rounding, border_size = default_style()
+  local valid = {}
+  for i, zone in ipairs(zones) do
+    if is_valid_zone(zone) then
+      local rules = {
+        float = true,
+        monitor = zone.monitor,
+        workspace = zone.workspace,
+        rounding = rounding,
+        border_size = border_size,
+      }
 
-  local default_border_size = config.border_size
-  if default_border_size == nil then
-    default_border_size = hl.get_config("general.border_size") or 0
-  end
-
-  for _, zone in ipairs(zones) do
-    zone.rules = zone.rules or {}
-    if zone.rules.border_size == nil then
-      zone.rules.border_size = default_border_size
-    end
-    if zone.rules.rounding == nil then
-      zone.rules.rounding = default_rounding
-    end
-
-    local mon = nil
-    if zone.monitor ~= nil then
-      mon = hl.get_monitor(zone.monitor)
-    elseif zone.workspace ~= nil then
-      local ws = hl.get_workspace(zone.workspace)
-      mon = ws and ws.monitor
-    end
-    zone.rules.float = true
-    if zone.monitor ~= nil and zone.rules.monitor == nil then
-      zone.rules.monitor = zone.monitor
-    end
-    if zone.workspace ~= nil and zone.rules.workspace == nil then
-      zone.rules.workspace = zone.workspace
-    end
-    if mon or (zone.w > 1 and zone.h > 1) then
-      local lx, ly, w, h = inset_zone(zone, mon)
-      if zone.rules.size == nil then
-        zone.rules.size = w .. " " .. h
+      -- Copied rather than modified in place, since zones may share one rules table.
+      for key, value in pairs(zone.rules or {}) do
+        rules[key] = value
       end
-      if zone.rules.move == nil then
-        zone.rules.move = lx .. " " .. ly
-      end
+      zone.rules = rules
+
+      local move, size = rule_geometry(zone)
+      rules.move = rules.move or move
+      rules.size = rules.size or size
+      table.insert(valid, zone)
+    else
+      notify(("ignoring zone %d: x, y, w and h must be numbers, and w and h above 0"):format(i))
     end
   end
+  return valid
 end
 
 local function scope_key(zone)
   if zone.workspace ~= nil then
     local ws = hl.get_workspace(zone.workspace)
-    return "ws:" .. ((ws and ws.addressable_name) or tostring(zone.workspace))
+    return "ws:" .. (ws and ws.addressable_name or tostring(zone.workspace))
   elseif zone.monitor ~= nil then
     local mon = hl.get_monitor(zone.monitor)
-    return "mon:" .. ((mon and mon.name) or tostring(zone.monitor))
+    return "mon:" .. (mon and mon.name or tostring(zone.monitor))
   end
   return "global"
 end
 
 local function aspect_diff(z1, z2, mon)
-  local _, _, w1, h1 = zone_bounds(z1, mon)
-  local _, _, w2, h2 = zone_bounds(z2, mon)
-  local r1 = w1 / h1
-  local r2 = w2 / h2
-  return math.max(r1 / r2, r2 / r1)
+  local r1, r2 = zone_rect(z1, mon), zone_rect(z2, mon)
+  local a1, a2 = r1.w / r1.h, r2.w / r2.h
+  return math.max(a1 / a2, a2 / a1)
 end
 
--- Map windows between zones in a new layout.
--- Attempts to map windows to zone by by aspect ratio.
+-- Maps the index of each occupied old zone to a new zone, preferring similar aspect ratios.
 local function map_zones(old_zones, new_zones, occupied, mon)
   local mapping = {}
   local claimed = {}
@@ -427,7 +437,7 @@ local function map_zones(old_zones, new_zones, occupied, mon)
       for ni, nz in ipairs(new_zones) do
         local diff = aspect_diff(oz, nz, mon)
         if diff <= ASPECT_THRESHOLD then
-          table.insert(candidates, { oi = oi, ni = ni, diff = diff })
+          table.insert(candidates, { oi = oi, ni = ni, diff = diff, distance = math.abs(oi - ni) })
         end
       end
     end
@@ -437,10 +447,10 @@ local function map_zones(old_zones, new_zones, occupied, mon)
     if a.diff ~= b.diff then
       return a.diff < b.diff
     end
-    if a.oi ~= b.oi then
-      return a.oi < b.oi
+    if a.distance ~= b.distance then
+      return a.distance < b.distance
     end
-    return a.ni < b.ni
+    return a.oi < b.oi
   end)
 
   for _, c in ipairs(candidates) do
@@ -450,17 +460,16 @@ local function map_zones(old_zones, new_zones, occupied, mon)
     end
   end
 
-  -- Fallback to relative index order
-  local next_ni = 1
+  -- Give the rest whichever zones are left, in order.
+  local ni = 1
   for oi = 1, #old_zones do
     if occupied[oi] and not mapping[oi] then
-      while next_ni <= #new_zones and claimed[next_ni] do
-        next_ni = next_ni + 1
+      while claimed[ni] do
+        ni = ni + 1
       end
-      if next_ni <= #new_zones then
-        mapping[oi] = next_ni
-        claimed[next_ni] = true
-        next_ni = next_ni + 1
+      if ni <= #new_zones then
+        mapping[oi] = ni
+        claimed[ni] = true
       end
     end
   end
@@ -468,215 +477,104 @@ local function map_zones(old_zones, new_zones, occupied, mon)
   return mapping
 end
 
-local function unzone_window(win, old_zone, mon)
-  local win_sel = "address:" .. win.address
-  local mon_w, mon_h = monitor_size(mon)
-  local target_w, target_h = win.size.x, win.size.y
-
-  local _, _, oz_w, oz_h = zone_bounds(old_zone, mon)
-  local tag, orig_w, orig_h = find_size_tag(win)
-  if tag then
-    hl.dispatch(hl.dsp.window.tag({ tag = "-" .. tag, window = win_sel }))
-    target_w, target_h = orig_w, orig_h
-  elseif oz_w >= mon_w or oz_h >= mon_h then
-    target_w = math.floor(target_w * POPOUT_SCALE)
-    target_h = math.floor(target_h * POPOUT_SCALE)
-  end
-  hl.dispatch(hl.dsp.window.resize({ x = target_w, y = target_h, relative = false, window = win_sel }))
-
-  local cx = math.floor(mon.x + (mon_w - target_w) / 2)
-  local cy = math.floor(mon.y + (mon_h - target_h) / 2)
-  hl.dispatch(hl.dsp.window.move({ x = cx, y = cy, relative = false, window = win_sel }))
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "rounding", value = hl.get_config("decoration.rounding"), window = win_sel }))
-  hl.dispatch(hl.dsp.window.set_prop({ prop = "border_size", value = hl.get_config("general.border_size"), window = win_sel }))
-  hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = win_sel }))
-end
-
-local function reflow_windows(mon, windows, old_zones, incoming)
-  local old_rects = {}
-  for oi, oz in ipairs(old_zones) do
-    local lx, ly, w, h = inset_zone(oz, mon)
-    old_rects[oi] = { x = mon.x + lx, y = mon.y + ly, w = w, h = h }
-  end
-
-  local matches = {}
-  local unzoned_by_ws = {}
-  local occupied = {}
-
+-- Moves the windows of one workspace from their old zones to the new ones.
+local function reflow(windows, old_zones, new_zones, mon)
+  local zoned, unzoned, occupied = {}, {}, {}
   for _, win in ipairs(windows) do
-    if not config.ignore_window(win) and (win.fullscreen or 0) == 0 and not win.pinned then
-      local matched_oi = nil
-      for oi, r in ipairs(old_rects) do
-        if win.at.x == r.x and win.at.y == r.y and win.size.x == r.w and win.size.y == r.h then
-          matched_oi = oi
-          break
-        end
-      end
-
-      if matched_oi then
-        table.insert(matches, { win = win, oi = matched_oi })
-        occupied[matched_oi] = true
-      else
-        local ws_key = (win.workspace and win.workspace.addressable_name) or ""
-        unzoned_by_ws[ws_key] = unzoned_by_ws[ws_key] or {}
-        table.insert(unzoned_by_ws[ws_key], win)
-      end
-    end
-  end
-
-  local mapping = #old_zones > 0 and map_zones(old_zones, incoming, occupied, mon) or {}
-  local filled_by_ws = {}
-
-  for _, m in ipairs(matches) do
-    local ni = mapping[m.oi]
-    if ni and incoming[ni] then
-      place_window_in_zone(m.win, incoming[ni], mon)
-      local ws_key = (m.win.workspace and m.win.workspace.addressable_name) or ""
-      filled_by_ws[ws_key] = filled_by_ws[ws_key] or {}
-      filled_by_ws[ws_key][ni] = true
+    local _, oi = find_zone(win, old_zones, mon)
+    if oi then
+      table.insert(zoned, { win = win, oi = oi })
+      occupied[oi] = true
     else
-      unzone_window(m.win, old_zones[m.oi], mon)
+      table.insert(unzoned, win)
     end
   end
 
-  -- When transitioning to a layout with more zones, fill open zones with
-  -- unzoned floating windows on the same workspace (most recently focused first).
-  if #incoming > #old_zones then
-    for ws_key, unzoned in pairs(unzoned_by_ws) do
-      table.sort(unzoned, function(a, b)
-        return (a.focus_history_id or math.huge) < (b.focus_history_id or math.huge)
-      end)
+  local mapping = map_zones(old_zones, new_zones, occupied, mon)
+  local filled = {}
+  for _, entry in ipairs(zoned) do
+    local ni = mapping[entry.oi]
+    if ni then
+      enter_zone(entry.win, new_zones[ni], mon)
+      filled[ni] = true
+    else
+      pop_out(entry.win, old_zones[entry.oi], mon)
+    end
+  end
 
-      local filled = filled_by_ws[ws_key] or {}
-      local idx = 1
-      for ni, zone in ipairs(incoming) do
-        if not filled[ni] then
-          local win = unzoned[idx]
-          if not win then
-            break
-          end
-          idx = idx + 1
-
-          if not find_size_tag(win) then
-            local size_tag = TAG_PREFIX .. win.size.x .. "x" .. win.size.y
-            hl.dispatch(hl.dsp.window.tag({ tag = "+" .. size_tag, window = "address:" .. win.address }))
-          end
-          place_window_in_zone(win, zone, mon)
-        end
+  if config.fill_empty_zones and #new_zones > #old_zones then
+    table.sort(unzoned, function(a, b)
+      return a.focus_history_id < b.focus_history_id
+    end)
+    for ni, zone in ipairs(new_zones) do
+      if not filled[ni] and #unzoned > 0 then
+        local win = table.remove(unzoned, 1)
+        remember_size(win)
+        enter_zone(win, zone, mon)
       end
     end
   end
 end
 
---- Switch active zones, reflowing floating windows on affected workspaces/monitors.
+--- Switch active zones, moving windows from their old zones to the new ones.
 ---@param new_zones HyprZone.Zone[]
----@param replace? boolean When true, replace all active zones instead of merging.
+---@param replace? boolean When true, replace all active zones instead of only those with the same scope.
 function M.switch_layout(new_zones, replace)
-  init_zones(new_zones)
+  local old_zones = config.zones or {}
+  new_zones = init_zones(new_zones)
 
-  -- Group incoming zones by scope (workspace, monitor, or global).
-  local new_by_scope = {}
-  local scope_order = {}
+  local replaced = {}
   for _, zone in ipairs(new_zones) do
-    local key = scope_key(zone)
-    if not new_by_scope[key] then
-      new_by_scope[key] = {}
-      table.insert(scope_order, key)
-    end
-    table.insert(new_by_scope[key], zone)
+    replaced[scope_key(zone)] = true
   end
 
-  -- Split existing zones into replaced scopes vs untouched scopes.
-  local old_by_scope = {}
-  local kept_zones = {}
-  for _, zone in ipairs(config.zones) do
-    local key = scope_key(zone)
-    if new_by_scope[key] then
-      old_by_scope[key] = old_by_scope[key] or {}
-      table.insert(old_by_scope[key], zone)
-    elseif not replace then
-      table.insert(kept_zones, zone)
+  config.zones = {}
+  for _, zone in ipairs(old_zones) do
+    if not replace and not replaced[scope_key(zone)] then
+      table.insert(config.zones, zone)
     end
   end
-
-  -- Track which scopes will exist after the switch so lower-precedence
-  -- scopes don't reflow windows owned by a more specific scope.
-  local next_scopes = {}
-  for _, z in ipairs(kept_zones) do
-    next_scopes[scope_key(z)] = true
-  end
-  for _, k in ipairs(scope_order) do
-    next_scopes[k] = true
-  end
-
-  -- Reflow windows in each affected scope without disturbing focus.
-  for _, key in ipairs(scope_order) do
-    local old_zones = old_by_scope[key] or {}
-    local incoming = new_by_scope[key]
-    local sample = incoming[1]
-
-    if sample.workspace ~= nil then
-      local ws = hl.get_workspace(sample.workspace)
-      local mon = (sample.monitor ~= nil and hl.get_monitor(sample.monitor)) or (ws and ws.monitor)
-      if ws and mon then
-        local windows = hl.get_windows({ workspace = ws, floating = true, mapped = true })
-        reflow_windows(mon, windows, old_zones, incoming)
-      end
-    elseif sample.monitor ~= nil then
-      local mon = hl.get_monitor(sample.monitor)
-      if mon then
-        local all_wins = hl.get_windows({ monitor = mon.name, floating = true, mapped = true })
-        local windows = {}
-        for _, win in ipairs(all_wins) do
-          local ws_scope = win.workspace and ("ws:" .. win.workspace.addressable_name)
-          if not ws_scope or not next_scopes[ws_scope] then
-            table.insert(windows, win)
-          end
-        end
-        reflow_windows(mon, windows, old_zones, incoming)
-      end
-    else
-      for _, mon in ipairs(hl.get_monitors()) do
-        if not next_scopes["mon:" .. mon.name] then
-          local all_wins = hl.get_windows({ monitor = mon.name, floating = true, mapped = true })
-          local windows = {}
-          for _, win in ipairs(all_wins) do
-            local ws_scope = win.workspace and ("ws:" .. win.workspace.addressable_name)
-            if not ws_scope or not next_scopes[ws_scope] then
-              table.insert(windows, win)
-            end
-          end
-          reflow_windows(mon, windows, old_zones, incoming)
-        end
-      end
-    end
-  end
-
   for _, zone in ipairs(new_zones) do
-    table.insert(kept_zones, zone)
+    table.insert(config.zones, zone)
   end
-  config.zones = kept_zones
+
+  local workspaces = {}
+  for _, win in ipairs(hl.get_windows({ floating = true })) do
+    local mon, ws = win.monitor, win.workspace
+    if mon and ws and not win.pinned and is_managed(win) then
+      local name = ws.addressable_name
+      workspaces[name] = workspaces[name] or { mon = mon, ws = ws, windows = {} }
+      table.insert(workspaces[name].windows, win)
+    end
+  end
+
+  for _, entry in pairs(workspaces) do
+    local mon, ws = entry.mon, entry.ws
+    reflow(entry.windows, zones_for(old_zones, mon, ws), zones_for(config.zones, mon, ws), mon)
+  end
 end
 
 ---@param opts? HyprZone.Config
 function M.setup(opts)
-  opts = opts or {}
-
-  config = {
-    zones = opts.zones or defaults.zones,
-    follow_gaps = defaults.follow_gaps,
-    rounding = opts.rounding,
-    border_size = opts.border_size,
-    keybinds = opts.keybinds or defaults.keybinds,
-    ignore_window = opts.ignore_window or defaults.ignore_window,
-  }
-
-  if opts.follow_gaps ~= nil then
-    config.follow_gaps = opts.follow_gaps
+  for key, value in pairs(opts or {}) do
+    config[key] = value
   end
 
-  init_zones(config.zones)
-  init_binds(config.keybinds)
+  config.zones = init_zones(config.zones)
+
+  local keys = config.keybinds or {}
+  bind_drag(keys.drag)
+  bind_drag(keys.drag_to_zone, function()
+    drop(false)
+  end)
+  bind_drag(keys.drag_swap, function()
+    drop(true)
+  end)
+  if keys.move_to_zone then
+    hl.bind(keys.move_to_zone, function()
+      M.move_to_zone()
+    end)
+  end
 
   return M
 end
