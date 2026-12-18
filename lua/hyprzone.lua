@@ -9,6 +9,7 @@
 ---@class HyprZone.Zone
 ---@field monitor? HL.MonitorSelector Optional monitor selector
 ---@field workspace? HL.WorkspaceSelector Optional workspace selector
+---@field layout? string Layout this zone belongs to. Zones without one are active from the start.
 ---@field x number Monitor-local X offset (pixels, or 0-1 fraction of monitor width).
 ---@field y number Monitor-local Y offset (pixels, or 0-1 fraction of monitor height).
 ---@field w number Zone width (pixels, or 0-1 fraction of monitor width).
@@ -32,7 +33,6 @@ local ASPECT_THRESHOLD = 1.5
 local POPOUT_SCALE = 0.80
 local NO_GAPS = { top = 0, right = 0, bottom = 0, left = 0 }
 
--- Field names for each axis, so that horizontal and vertical layout share the same math.
 local AXES = {
   { pos = "x", size = "w", near = "left", far = "right" },
   { pos = "y", size = "h", near = "top", far = "bottom" },
@@ -51,6 +51,7 @@ local config = {
   end,
 }
 
+local all_zones = {}
 local drag_origin = nil
 
 local function notify(text)
@@ -168,7 +169,7 @@ local function window_rect(zone, mon)
   return rect
 end
 
--- Returns rules describing zone rect as `move` and `size` window rules.
+-- Returns rules describing zone rect as move and size window rules.
 local function rule_geometry(zone)
   local mon = config.follow_reserved and zone.monitor and hl.get_monitor(zone.monitor) or nil
   local reserved = reserved_space(mon)
@@ -193,17 +194,17 @@ local function is_managed(win)
   return win.floating and win.fullscreen == 0 and not config.ignore_window(win)
 end
 
--- Returns the zone a window is sitting in, and its index.
+-- Returns the zone a window is in, and its index.
 local function find_zone(win, zones, mon)
   for i, zone in ipairs(zones) do
     local rect = window_rect(zone, mon)
-    -- Window geometry is truncated to whole pixels, so allow for being one off.
     local offset = math.max(
       math.abs(win.at.x - rect.x),
       math.abs(win.at.y - rect.y),
       math.abs(win.size.x - rect.w),
       math.abs(win.size.y - rect.h)
     )
+    -- Window geometry is truncated to whole pixels, so allow being off by one.
     if offset <= 1 then
       return zone, i
     end
@@ -211,7 +212,7 @@ local function find_zone(win, zones, mon)
   return nil
 end
 
--- Topmost floating window under the cursor.
+-- Topmost floating window under the cursor
 local function hovered_window()
   local cursor, mon = hl.get_cursor_pos(), hl.get_monitor_at_cursor()
   if not cursor or not mon then
@@ -220,8 +221,10 @@ local function hovered_window()
 
   -- Hyprland lists windows from bottom to top, so the last match is the topmost.
   local hovered = nil
+  local border = hl.get_config("general.border_size")
   for _, win in ipairs(hl.get_workspace_windows(visible_workspace(mon))) do
-    if win.floating and win.visible and contains(cursor, win.at.x, win.at.y, win.size.x, win.size.y) then
+    local x, y, w, h = win.at.x - border, win.at.y - border, win.size.x + 2 * border, win.size.y + 2 * border
+    if win.floating and win.visible and contains(cursor, x, y, w, h) then
       hovered = win
     end
   end
@@ -289,40 +292,12 @@ local function pop_out(win, old_zone, mon)
   dispatch("alter_zorder", win, { mode = "top" })
 end
 
--- Sends the windows in `zone` to the zone the dragged window came from.
+-- Sends the windows in zone to the zone the dragged window came from.
 local function swap_out(origin, zone, mon, ws)
   for _, win in ipairs(hl.get_workspace_windows(ws)) do
     if win.address ~= origin.address and not win.pinned and is_managed(win) and find_zone(win, { zone }, mon) then
       dispatch("move", win, { workspace = origin.workspace, follow = false })
       enter_zone(win, origin.zone, origin.monitor)
-    end
-  end
-end
-
----@param swap? boolean When true, move windows in the target zone to the dragged window's original zone.
-function M.move_to_zone(swap)
-  local origin = drag_origin
-  drag_origin = nil
-
-  local win, cursor, mon = hl.get_active_window(), hl.get_cursor_pos(), hl.get_monitor_at_cursor()
-  if not win or not cursor or not mon or not is_managed(win) then
-    return
-  end
-
-  local ws = visible_workspace(mon)
-  for _, zone in ipairs(zones_for(config.zones, mon, ws)) do
-    local rect = zone_rect(zone, mon)
-    if contains(cursor, rect.x, rect.y, rect.w, rect.h) then
-      if swap and origin and origin.zone and origin.address == win.address then
-        local same_place = origin.zone == zone and origin.monitor.name == mon.name
-        if not same_place then
-          swap_out(origin, zone, mon, ws)
-        end
-      end
-      remember_size(win)
-      dispatch("move", win, { workspace = ws })
-      enter_zone(win, zone, mon)
-      return
     end
   end
 end
@@ -392,7 +367,6 @@ local function init_zones(zones)
         border_size = border_size,
       }
 
-      -- Copied rather than modified in place, since zones may share one rules table.
       for key, value in pairs(zone.rules or {}) do
         rules[key] = value
       end
@@ -407,6 +381,17 @@ local function init_zones(zones)
     end
   end
   return valid
+end
+
+-- Returns the zones in a layout, or the zones without one when name is nil.
+local function zones_in_layout(name)
+  local zones = {}
+  for _, zone in ipairs(all_zones) do
+    if zone.layout == name then
+      table.insert(zones, zone)
+    end
+  end
+  return zones
 end
 
 local function scope_key(zone)
@@ -460,7 +445,7 @@ local function map_zones(old_zones, new_zones, occupied, mon)
     end
   end
 
-  -- Give the rest whichever zones are left, in order.
+  -- Fall back to relative-index mapping
   local ni = 1
   for oi = 1, #old_zones do
     if occupied[oi] and not mapping[oi] then
@@ -516,12 +501,48 @@ local function reflow(windows, old_zones, new_zones, mon)
   end
 end
 
+---@param swap? boolean When true, move windows in the target zone to the dragged window's original zone.
+function M.move_to_zone(swap)
+  local origin = drag_origin
+  drag_origin = nil
+
+  local win, cursor, mon = hl.get_active_window(), hl.get_cursor_pos(), hl.get_monitor_at_cursor()
+  if not win or not cursor or not mon or not is_managed(win) then
+    return
+  end
+
+  local ws = visible_workspace(mon)
+  for _, zone in ipairs(zones_for(config.zones, mon, ws)) do
+    local rect = zone_rect(zone, mon)
+    if contains(cursor, rect.x, rect.y, rect.w, rect.h) then
+      if swap and origin and origin.zone and origin.address == win.address then
+        local same_place = origin.zone == zone and origin.monitor.name == mon.name
+        if not same_place then
+          swap_out(origin, zone, mon, ws)
+        end
+      end
+      remember_size(win)
+      dispatch("move", win, { workspace = ws })
+      enter_zone(win, zone, mon)
+      return
+    end
+  end
+end
+
 --- Switch active zones, moving windows from their old zones to the new ones.
----@param new_zones HyprZone.Zone[]
+---@param layout? HyprZone.Zone[]|string Zones, or the name of a layout given to setup(). Nil means the zones without a layout.
 ---@param replace? boolean When true, replace all active zones instead of only those with the same scope.
-function M.switch_layout(new_zones, replace)
+function M.switch_layout(layout, replace)
   local old_zones = config.zones or {}
-  new_zones = init_zones(new_zones)
+  local new_zones
+  if type(layout) == "table" then
+    new_zones = init_zones(layout)
+  else
+    new_zones = zones_in_layout(layout)
+    if layout ~= nil and #new_zones == 0 then
+      return notify(("no zones have the layout '%s'"):format(tostring(layout)))
+    end
+  end
 
   local replaced = {}
   for _, zone in ipairs(new_zones) do
@@ -560,7 +581,8 @@ function M.setup(opts)
     config[key] = value
   end
 
-  config.zones = init_zones(config.zones)
+  all_zones = init_zones(config.zones)
+  config.zones = zones_in_layout(nil)
 
   local keys = config.keybinds or {}
   bind_drag(keys.drag)

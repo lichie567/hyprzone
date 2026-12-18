@@ -24,7 +24,7 @@ local zones = {
   -- With no workspace/monitor specified, this zone is a global default.
   { x = 1/4, y = 1/4, w = 1/2, h = 1/2 },  -- Single zone covering the center 50% of the screen.
 
-  -- When a more specific scope (monitor/workspace) is supplied given, pre-existing
+  -- When a more specific scope (monitor/workspace) is given, pre-existing
   -- global zones are replaced with whatever zones you define for that scope.
   { monitor   = "DP-1", x = 0,   y = 0,   w = 0.5, h = 1   }, -- Monitor DP-1 has two zones, a vertical split.
   { monitor   = "DP-1", x = 0.5, y = 0,   w = 0.5, h = 1   },
@@ -56,6 +56,7 @@ require("hyprzone").setup({
 | `w`, `h` | Size. Can be values in pixels or decimal `0.0 - 1.0`. |
 | `monitor` | Only use this zone on this monitor, accepts any Hyprland monitor selector, e.g. `"DP-1"`. |
 | `workspace` | Only use this zone on this workspace, e.g. `1` or `"special:magic"`. |
+| `layout` | Name of the layout this zone belongs to, e.g. `"thirds"`. Zones with a `layout` stay inactive until you switch to it. See [Switching layouts](#switching-layouts). |
 | `rules` | Window rule overrides, e.g. `{ rounding = 0 }`. See [Launching windows in zones](#launching-windows-in-zones). |
 
 The most specific zones win: if a workspace has its own zones, only those apply there. Otherwise its monitor's zones apply, and then zones with neither.
@@ -111,14 +112,33 @@ window_rule({
 }, zones[1].rules)
 ```
 
-**Note**: The zone `rules` are only injected during a call to `setup()` with a `zones` table supplied in options, or when calling `switch_layout()` to a new zone layout. If you define window rules like in the example above, make sure the zones you reference have had their `rules` inititialized.
+**Note**: The zone `rules` are only injected during a call to `setup()` with a `zones` table supplied in options, or when calling `switch_layout()` to a new zone layout. If you define window rules like in the example above, make sure the zones you reference have had their `rules` initialized. Zones with a `layout` are initialized by `setup()` too, so their `rules` are ready before you switch to that layout.
 
 ## Switching layouts
 
-`switch_layout(zones, replace)` changes zones on the fly and moves windows from the old zones to the new ones, matching them by shape. Windows left without a zone get their original size back and move to the middle of the screen.
+`switch_layout(layout, replace)` changes zones on the fly and moves windows from the old zones to the new ones, matching them by shape. Windows left without a zone get their original size back and move to the middle of the screen.
+
+`layout` can be the name of a layout. Give zones a `layout` name in `setup()`, and they stay inactive until you switch to it. Call `switch_layout()` with no name to switch to the zones without a `layout`.
 
 ```lua
-hl.bind("SUPER + F1", function()
+local zones = {
+  { x = 0,   y = 0, w = 0.5, h = 1 },
+  { x = 0.5, y = 0, w = 0.5, h = 1 },
+  { layout = "thirds", x = 0,   y = 0, w = 1/3, h = 1 },
+  { layout = "thirds", x = 1/3, y = 0, w = 1/3, h = 1 },
+  { layout = "thirds", x = 2/3, y = 0, w = 1/3, h = 1 },
+}
+
+local hyprzone = require("hyprzone").setup({ zones = zones })
+
+hl.bind("SUPER + F1", function() hyprzone.switch_layout() end)
+hl.bind("SUPER + F2", function() hyprzone.switch_layout("thirds") end)
+```
+
+`layout` can also be a list of zones:
+
+```lua
+hl.bind("SUPER + F3", function()
   hyprzone.switch_layout({
     { x = 0,    y = 0, w = 0.25, h = 1 },
     { x = 0.25, y = 0, w = 0.5,  h = 1 },
@@ -127,4 +147,4 @@ hl.bind("SUPER + F1", function()
 end)
 ```
 
-New zones replace those with the same monitor or workspace, and other zones stay. Pass `true` as the second argument to replace everything. Reloading the config goes back to the zones given to `setup()`.
+By default `switch_layout` does a "partial" layout swap. When swapping to a new layout, if the new layout does not define any zones for a certain scope (monitor/workspace), then those existing layouts are merged with the incoming layout. When `replace` is true, every known zone is dropped and only the zones explicitly in the supplied new layout will be activated.
