@@ -9,7 +9,7 @@
 ---@class HyprZone.Zone
 ---@field monitor? HL.MonitorSelector Optional monitor selector
 ---@field workspace? HL.WorkspaceSelector Optional workspace selector
----@field layout? string Layout this zone belongs to. Zones without one are active from the start.
+---@field layout? string Layout this zone belongs to. Zones without one belong to the default layout.
 ---@field x number Monitor-local X offset (pixels, or 0-1 fraction of monitor width).
 ---@field y number Monitor-local Y offset (pixels, or 0-1 fraction of monitor height).
 ---@field w number Zone width (pixels, or 0-1 fraction of monitor width).
@@ -18,6 +18,7 @@
 
 ---@class HyprZone.Config
 ---@field zones? HyprZone.Zone[]
+---@field default_layout? string Name of the layout that is active from the start.
 ---@field keybinds? HyprZone.Keybinds
 ---@field follow_gaps? boolean Follow Hyprland's general.gaps_in and general.gaps_out settings.
 ---@field follow_reserved? boolean Lay zones out around bars and other reserved screen space.
@@ -383,13 +384,17 @@ local function init_zones(zones)
   return valid
 end
 
--- Returns the zones in a layout, or the zones without one when name is nil.
+-- Returns the zones in a layout, or in the default layout when name is nil.
 local function zones_in_layout(name)
+  name = name or config.default_layout
   local zones = {}
   for _, zone in ipairs(all_zones) do
-    if zone.layout == name then
+    if (zone.layout or config.default_layout) == name then
       table.insert(zones, zone)
     end
+  end
+  if name ~= nil and #zones == 0 then
+    notify(("no known layout '%s'"):format(tostring(name)))
   end
   return zones
 end
@@ -530,7 +535,7 @@ function M.move_to_zone(swap)
 end
 
 --- Switch active zones, moving windows from their old zones to the new ones.
----@param layout? HyprZone.Zone[]|string Zones, or the name of a layout given to setup(). Nil means the zones without a layout.
+---@param layout? HyprZone.Zone[]|string Zones, or the name of a layout given to setup(). Nil means the default layout.
 ---@param replace? boolean When true, replace all active zones instead of only those with the same scope.
 function M.switch_layout(layout, replace)
   local old_zones = config.zones or {}
@@ -539,8 +544,8 @@ function M.switch_layout(layout, replace)
     new_zones = init_zones(layout)
   else
     new_zones = zones_in_layout(layout)
-    if layout ~= nil and #new_zones == 0 then
-      return notify(("no zones have the layout '%s'"):format(tostring(layout)))
+    if #new_zones == 0 then
+      return
     end
   end
 
@@ -582,7 +587,7 @@ function M.setup(opts)
   end
 
   all_zones = init_zones(config.zones)
-  config.zones = zones_in_layout(nil)
+  config.zones = zones_in_layout()
 
   local keys = config.keybinds or {}
   bind_drag(keys.drag)

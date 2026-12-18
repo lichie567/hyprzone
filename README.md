@@ -56,7 +56,7 @@ require("hyprzone").setup({
 | `w`, `h` | Size. Can be values in pixels or decimal `0.0 - 1.0`. |
 | `monitor` | Only use this zone on this monitor, accepts any Hyprland monitor selector, e.g. `"DP-1"`. |
 | `workspace` | Only use this zone on this workspace, e.g. `1` or `"special:magic"`. |
-| `layout` | Name of the layout this zone belongs to, e.g. `"thirds"`. Zones with a `layout` stay inactive until you switch to it. See [Switching layouts](#switching-layouts). |
+| `layout` | Name of the layout this zone belongs to, e.g. `"thirds"`. Zones without one belong to the default layout. Zones in any other layout stay inactive until you switch to it. See [Switching layouts](#switching-layouts). |
 | `rules` | Window rule overrides, e.g. `{ rounding = 0 }`. See [Launching windows in zones](#launching-windows-in-zones). |
 
 The most specific zones win: if a workspace has its own zones, only those apply there. Otherwise its monitor's zones apply, and then zones with neither.
@@ -66,6 +66,7 @@ The most specific zones win: if a workspace has its own zones, only those apply 
 | Option | Default | Description |
 | --- | --- | --- |
 | `zones` | `{}` | List of zones. |
+| `default_layout` | none | Name of layout to enable at startup. Zones without a `layout` are always included. |
 | `keybinds` | `{}` | See below. |
 | `follow_gaps` | `false` | Apply `general.gaps_in` and `general.gaps_out` around windows in zones. |
 | `follow_reserved` | `false` | Lay out zones around bars and other reserved space, instead of the whole monitor. |
@@ -118,7 +119,9 @@ window_rule({
 
 `switch_layout(layout, replace)` changes zones on the fly and moves windows from the old zones to the new ones, matching them by shape. Windows left without a zone get their original size back and move to the middle of the screen.
 
-`layout` can be the name of a layout. Give zones a `layout` name in `setup()`, and they stay inactive until you switch to it. Call `switch_layout()` with no name to switch to the zones without a `layout`.
+`layout` can be the name of a layout. Give zones a `layout` name in `setup()`, and they stay inactive until you switch to it. Call `switch_layout()` with no name to switch back to the default layout.
+
+The default layout is the zones without a `layout`. Set the `default_layout` option to give it a name, or to start in one of your named layouts.
 
 ```lua
 local zones = {
