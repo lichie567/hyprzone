@@ -117,7 +117,7 @@ window_rule({
 
 ## Switching layouts
 
-`switch_layout(layout, replace)` changes zones on the fly and moves windows from the old zones to the new ones, matching them by shape. Windows left without a zone get their original size back and move to the middle of the screen.
+`switch_layout(layout, replace)` changes zones on the fly and moves windows from the old zones to the new ones, matching them by shape. Windows left without a zone pop out to the center of the screen.
 
 `layout` can be the name of a layout. Give zones a `layout` name in `setup()`, and they stay inactive until you switch to it. Call `switch_layout()` with no name to switch back to the default layout.
 
@@ -134,7 +134,7 @@ local zones = {
 
 local hyprzone = require("hyprzone").setup({ zones = zones })
 
-hl.bind("SUPER + F1", function() hyprzone.switch_layout() end)
+hl.bind("SUPER + F1", function() hyprzone.switch_layout() end)  -- No args meand default layout
 hl.bind("SUPER + F2", function() hyprzone.switch_layout("thirds") end)
 ```
 
