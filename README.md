@@ -21,7 +21,7 @@ In `hyprland.lua`, **after** your `hl.config()` call:
 
 ```lua
 local zones = {
-  -- With no workspace/monitor specified, this zone is a global default.
+  -- With no workspace/monitor specified its treated as a global zone.
   { x = 1/4, y = 1/4, w = 1/2, h = 1/2 },  -- Single zone covering the center 50% of the screen.
 
   -- When a more specific scope (monitor/workspace) is given, pre-existing
@@ -56,10 +56,10 @@ require("hyprzone").setup({
 | `w`, `h` | Size. Can be values in pixels or decimal `0.0 - 1.0`. |
 | `monitor` | Only use this zone on this monitor, accepts any Hyprland monitor selector, e.g. `"DP-1"`. |
 | `workspace` | Only use this zone on this workspace, e.g. `1` or `"special:magic"`. |
-| `layout` | Name of the layout this zone belongs to, e.g. `"thirds"`. Zones without one belong to the default layout. Zones in any other layout stay inactive until you switch to it. See [Switching layouts](#switching-layouts). |
+| `layout` | Name of the layout this zone belongs to, e.g. `"columns"`. Zones without one belong to the default layout. Zones in any other layout stay inactive until you switch to it. See [Switching layouts](#switching-layouts). |
 | `rules` | Window rule overrides, e.g. `{ rounding = 0 }`. See [Launching windows in zones](#launching-windows-in-zones). |
 
-The most specific zones win: if a workspace has its own zones, only those apply there. Otherwise its monitor's zones apply, and then zones with neither.
+The most specific matching scope wins. If a workspace has any zones assigned to it, only those assigned zones exist on that workspace. Otherwise any matching monitor's zones apply, and then any global zones.
 
 ## Options
 
@@ -76,7 +76,7 @@ The most specific zones win: if a workspace has its own zones, only those apply 
 | `ignore_window` | none | Function that returns `true` for windows HyprZone should leave alone. |
 
 
-For example, to ignore windows with content_type "game":
+For example, to ignore windows with `content_type` "game":
 ```lua
 ignore_window = function(window)
   return window.content_type == "game"
@@ -127,15 +127,15 @@ The default layout is the zones without a `layout`. Set the `default_layout` opt
 local zones = {
   { x = 0,   y = 0, w = 0.5, h = 1 },
   { x = 0.5, y = 0, w = 0.5, h = 1 },
-  { layout = "thirds", x = 0,   y = 0, w = 1/3, h = 1 },
-  { layout = "thirds", x = 1/3, y = 0, w = 1/3, h = 1 },
-  { layout = "thirds", x = 2/3, y = 0, w = 1/3, h = 1 },
+  { layout = "columns", x = 0,   y = 0, w = 1/3, h = 1 },
+  { layout = "columns", x = 1/3, y = 0, w = 1/3, h = 1 },
+  { layout = "columns", x = 2/3, y = 0, w = 1/3, h = 1 },
 }
 
 local hyprzone = require("hyprzone").setup({ zones = zones })
 
-hl.bind("SUPER + F1", function() hyprzone.switch_layout() end)  -- No args meand default layout
-hl.bind("SUPER + F2", function() hyprzone.switch_layout("thirds") end)
+hl.bind("SUPER + F1", function() hyprzone.switch_layout() end)  -- No args means default layout
+hl.bind("SUPER + F2", function() hyprzone.switch_layout("columns") end)
 ```
 
 `layout` can also be a list of zones:
